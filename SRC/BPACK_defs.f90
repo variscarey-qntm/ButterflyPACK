@@ -21,6 +21,9 @@
 
 module BPACK_DEFS
 
+#ifdef MPI4
+    use bpack_ilp64
+#endif
 #ifdef MPIMODULE
 #ifdef HAVE_MPI
     use MPI
@@ -1105,7 +1108,7 @@ integer, allocatable::index_MD(:, :, :) !< an array of block offsets
         subroutine C_Compressibility_MD(Ndim,groupm, groupn, val, quant)
             USE, INTRINSIC :: ISO_C_BINDING
             type(c_ptr) :: quant
-            integer, INTENT(IN):: Ndim
+            integer(kind=C_INT), INTENT(IN):: Ndim
             integer(kind=C_INT), INTENT(IN):: groupm(Ndim), groupn(Ndim)
             integer(kind=C_INT)::val
         end subroutine C_Compressibility_MD
@@ -1196,7 +1199,7 @@ integer, allocatable::index_MD(:, :, :) !< an array of block offsets
         subroutine C_HMatVec_MD(Ndim, trans, Nin, Nout, num_vect, Vin, Vout, quant)
             USE, INTRINSIC :: ISO_C_BINDING
             import::mesh, proctree, Hstat
-            integer Ndim
+            integer(kind=C_INT) Ndim
             type(c_ptr) :: quant
             integer(kind=C_INT), INTENT(IN):: Nin(Ndim), Nout(Ndim), num_vect
             CBIND_DT::Vin(product(Nin), num_vect), Vout(product(Nout), num_vect)
@@ -1222,6 +1225,16 @@ integer, allocatable::index_MD(:, :, :) !< an array of block offsets
 
     ! integer,allocatable:: basis_group_pre(:,:)
 contains
+
+    elemental function checked_c_int(value) result(converted)
+        integer, intent(in) :: value
+        integer(c_int) :: converted
+        if (value > int(huge(0_c_int), kind(0)) .or. &
+            value < -int(huge(0_c_int), kind(0)) - 1) then
+            error stop 'ButterflyPACK C interface integer exceeds the 32-bit int range'
+        endif
+        converted = int(value, c_int)
+    end function checked_c_int
 
     !> deallocate all entries of an iarray
     subroutine iarray_finalizer(lst)

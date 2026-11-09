@@ -43,6 +43,54 @@ make install
 ( see example cmake script in example_scripts: run_cmake_build_gnu_ubuntu.sh, run_cmake_build_intel_ubuntu.sh, run_cmake_build_gnu_cori.sh, run_cmake_build_intel_cori.sh)
 ```
 
+### MPI4 numerical-library integer adapters
+
+The opt-in CMake option `-DMPI4=ON` targets GNU Fortran with Fortran 2018
+assumed-rank support and an MPI-4 implementation. Under `#ifdef MPI4`,
+numerical-library adapters convert
+ButterflyPACK's default integers to 8-byte (64-bit, not 8-bit) integers
+immediately before calling BLAS, LAPACK or ScaLAPACK. Descriptors, pivots,
+integer workspaces and integer results are converted as needed; returned
+values that cannot fit in a ButterflyPACK integer are rejected.
+Only the bundled modified `LAPACK_*.f` and `SCALAPACK_*.f` implementations
+are compiled with `-fdefault-integer-8`. Application Fortran integers and
+the existing C/C++ interfaces are unchanged. The default build is unchanged.
+
+Use matching ILP64 OpenBLAS, LAPACK and ScaLAPACK installations. In particular,
+build the `mpi_large` branch of `variscarey-qntm/scalapack` with 8-byte
+Fortran integers against the same MPI and ILP64 BLAS/LAPACK. Ordinary LP64
+libraries are not interchangeable, even when they export the same symbols.
+The numerical libraries must expose the usual unsuffixed Fortran symbols
+(for example, `dgemm_`).
+
+```
+cmake -S . -B build-mpi4 \
+  -DMPI4=ON \
+  -DCMAKE_Fortran_COMPILER=mpifort \
+  -DCMAKE_C_COMPILER=mpicc \
+  -DCMAKE_CXX_COMPILER=mpicxx \
+  -DTPL_BLAS_LIBRARIES=/path/to/ilp64/libopenblas.so \
+  -DTPL_LAPACK_LIBRARIES=/path/to/ilp64/libopenblas.so \
+  -DTPL_SCALAPACK_LIBRARIES=/path/to/ilp64/libscalapack.so
+cmake --build build-mpi4
+ctest --test-dir build-mpi4 -R ilp64 --output-on-failure
+```
+
+Use a fresh build directory when switching modes. Do not compile ButterflyPACK
+or its Fortran applications with a global `-fdefault-integer-8` flag.
+This mode only adapts numerical-library calls: ButterflyPACK's MPI calls,
+counts, dimensions and indices retain their existing limits. It does not
+enable the earlier experimental MPI large-count bridge or require its mapping
+header. ScaLAPACK itself can use MPI-4 large-count operations internally.
+CMake checks for the MPI-4 C large-count API, but the user remains responsible
+for selecting matching ILP64 numerical libraries. The `ilp64` regression tests
+exercise LAPACK numerically in all four precisions and use ILP64 ScaLAPACK test
+doubles to verify argument conversion; distributed numerical validation still
+requires your ScaLAPACK build. OpenBLAS batch GEMM is disabled
+in this mode; the existing individual GEMM path is used instead.
+MAGMA, ARPACK/PARPACK, PaRSEC, ZFP and FFTW integrations are currently rejected
+in this mode rather than assuming their integer interfaces are ILP64-compatible.
+
 ### Without MPI
 For users that don't want to use MPI, ButterflyPACK can be built with only shared-memory parallelism. The installation uses CMake build system and requires BLAS and LAPACK. Fortran and CPP examples for kernel ridge regression can be found at https://github.com/liuyangzhuan/ButterflyPACK/blob/master/EXAMPLE/KERREG_Driver_seq.f90 and https://github.com/liuyangzhuan/ButterflyPACK/blob/master/EXAMPLE/InterfaceTest_simple_seq.cpp 
 
@@ -121,5 +169,3 @@ make install
 [14] Y. Liu, "A comparative study of butterfly-enhanced direct integral and differential equation solvers for high-frequency electromagnetic analysis involving inhomogeneous dielectrics," 3rd URSI Atlantic Radio Science Meeting (AT-AP-RASC), 2022. 
 
 [15] Y. Liu, J. Song, R. Burridge, and J. Qian, "A fast butterfly-compressed Hadamard-Babich integrator for high-frequency inhomogenous Helmholtz equations in variable media," SIAM J. Multiscale Model. Simul., 2022. 
-
-
