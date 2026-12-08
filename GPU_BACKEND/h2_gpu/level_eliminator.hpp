@@ -846,7 +846,9 @@ public:
             std::fflush(stdout);
         }
         if (near_copy_stream_ != nullptr) {   // (release_level_data waited for the last scatter)
+#ifdef H2_HAVE_NVCOMP
             fill_compressor_.hold_staging(nullptr);
+#endif
             if (near_scatter_done_ != nullptr) cudaEventDestroy(near_scatter_done_);
             if (near_prefetch_done_ != nullptr) cudaEventDestroy(near_prefetch_done_);
             if (near_reuse_ != nullptr) cudaEventDestroy(near_reuse_);
@@ -1662,6 +1664,7 @@ private:
     bool collect_fill_source(const BoxState& st, S* dst, std::vector<const void*>& h_src,
                              std::vector<void*>& h_dst, int store = 0);
     // One batch for everything collected.
+    struct AdoptedBlock { bool schur; uint64_t key; DeviceMatrix* m; };
 #ifdef H2_HAVE_NVCOMP
     // Whether this block is adopted and still packed (its ptr is null and the
     // key is in the packed store).  A null ptr otherwise means "no block
@@ -1675,7 +1678,6 @@ private:
         const auto it = packed_edges_.find(key);
         return it != packed_edges_.end() && it->second.live;
     }
-    struct AdoptedBlock { bool schur; uint64_t key; DeviceMatrix* m; };
     enum MatSite { MatBeginSchur = 0, MatOwnerJoin, MatGroup, MatDownload, MatGenerator,
                    MatBuildParent, MatSiteCount };
     // `take`: where a block's raw memory comes from instead of a heap block of
@@ -1732,6 +1734,7 @@ private:
         }
     }
 #else
+    bool is_packed_edge(uint64_t) const { return false; }
     void assert_not_packed(bool, uint64_t, const char*) const {}
 #endif
     // A near-field block this window writes, keyed by its map slot (stable
@@ -1851,6 +1854,7 @@ private:
         fill_compressor_.release();
     }
     bool near_sampled_ = false;
+#endif
     uint64_t owner_group_stamp_ = 1ull << 40;   // skeleton lists of a group's image
 
     // BPACK_CHECK=heap: every device pointer a launch item carries must lie in
@@ -1921,6 +1925,7 @@ private:
             want_device(e.c, name, "c", i);
         }
     }
+#ifdef H2_HAVE_NVCOMP
     std::unordered_map<char*, size_t> packed_live_;   // group allocation -> live blocks in it
 
     // ---- the near-block compressed store (GPU_CA_PLAN.md step 3c)
@@ -2370,7 +2375,6 @@ private:
         return pb->home0 + want <= chunk_homes_.size() ? want : 0;
     }
 #endif
-#ifdef H2_HAVE_NVCOMP
     // A block the wave's gather will read, placed at a known offset of the
     // gather window.  The offset is fixed before the items are staged, which
     // is what lets the gather keep one up-front staging: a GatherItem's src
@@ -2426,6 +2430,7 @@ private:
     // The transient reserve behind the hold limit assumes these sizes.
     size_t near_group_budget() const { return kNearGroupBudget; }
     size_t owner_window_bytes() const { return kOwnerWindowBytes; }
+#ifdef H2_HAVE_NVCOMP
     void materialize_into_window(const std::vector<WinBlock>& list, char* window, cudaStream_t stream) {
         if (list.empty() || window == nullptr) return;
         auto& stats = eliminator_stats();
@@ -3329,7 +3334,9 @@ private:
         launch_copy_spans(d_items, static_cast<int>(spans.size()), max_words, cs);
         check_cuda(cudaEventRecord(near_scatter_done_, cs), "near scatter event");
         ++near_scatter_seq_;
+#ifdef H2_HAVE_NVCOMP
         fill_compressor_.hold_staging(near_scatter_done_);
+#endif
     }
     void wait_near_scatter_host() {
         if (near_scatter_synced_ == near_scatter_seq_) return;
@@ -6490,6 +6497,10 @@ int LevelEliminator<CoordType, DataType, KernelType>::eliminate_wave(
         auto tag_fills = [&](size_t pass) {
             while (fill_pass.size() < fills.size()) fill_pass.push_back(pass);
         };
+    #else
+        auto gather_src = [&](DeviceMatrix& m, bool, uint64_t) -> const S* { return m.ptr; };
+        auto pass_of = [&](const DeviceMatrix&) { return size_t{0}; };
+        auto tag_fills = [&](size_t) {};
     #endif
 
         for (int i : chunk_active) {
@@ -6714,6 +6725,7 @@ int LevelEliminator<CoordType, DataType, KernelType>::eliminate_wave(
         const size_t off_evals = meta_.append(evals);
         // the window's passes run one after another, so the items must be
         // contiguous by pass: each pass loads the window, then gathers from it
+#ifdef H2_HAVE_NVCOMP
         std::vector<size_t> pass_count;
         if (fill_window != nullptr) {
             while (fill_pass.size() < fills.size()) fill_pass.push_back(0);
@@ -6730,6 +6742,7 @@ int LevelEliminator<CoordType, DataType, KernelType>::eliminate_wave(
             }
             fills.swap(sorted);
         }
+#endif
         const size_t off_fills = meta_.append(fills);
         const size_t off_copy_full = meta_.append(copy_full);
         const size_t off_identities = meta_.append(identities);
@@ -6795,6 +6808,7 @@ int LevelEliminator<CoordType, DataType, KernelType>::eliminate_wave(
             EntryOriginScope origin(EntryOrigin::box);  // (collective entries' profile)
             eval_blocks(evals, meta_, md, off_evals, max_eval_m, max_eval_n, stream);
         }
+#ifdef H2_HAVE_NVCOMP
         if (fill_window != nullptr) {
             auto& st_fw = eliminator_stats();
             st_fw.fw_passes += static_cast<int64_t>(win_passes.size());
@@ -6812,7 +6826,9 @@ int LevelEliminator<CoordType, DataType, KernelType>::eliminate_wave(
             }
             heap_.free(fill_window);
             fill_window = nullptr;
-        } else {
+        } else
+#endif
+        {
             launch_gather(reinterpret_cast<const GatherItem*>(items(off_fills)), static_cast<int>(fills.size()),
                           max_fill_m, max_fill_n, md, stream);
         }
@@ -7181,7 +7197,9 @@ int LevelEliminator<CoordType, DataType, KernelType>::eliminate_wave(
     // Each group stages its own image, because a slot list is an offset into
     // the image it was appended to (current_slots_in) and so cannot be shared
     // across uploads; the stamp is bumped per group to force the re-append.
+#ifdef H2_HAVE_NVCOMP
     std::optional<GatherPlan> next_plan;   // the next group's gather, run under this group's GEMMs
+#endif
     for (size_t gi = 0; gi < owner_groups.size(); ++gi) {
         const auto [first, last] = owner_groups[gi];
         phase.next("group put back");
@@ -7223,6 +7241,7 @@ int LevelEliminator<CoordType, DataType, KernelType>::eliminate_wave(
         // group adds to the heap - in one heap block (group_arena_).  A block
         // the pack leaves raw after all moves to a block of its own before
         // that one goes back, so the decision itself stays where it was.
+#ifdef H2_HAVE_NVCOMP
         std::unordered_set<const DeviceMatrix*> arena_set;
         if (kHoldNearBlocksPacked && compress_factors_ >= 1) {
             size_t group_raw = 0;
@@ -7293,6 +7312,18 @@ int LevelEliminator<CoordType, DataType, KernelType>::eliminate_wave(
                 materialize_adopted(want, stream, MatGroup, &arena_take);
             }
         }
+#else
+        for (size_t i = first; i < last; ++i) {
+            Target& t = targets[i];
+            if (t.block->ptr != nullptr) continue;
+            const size_t raw = static_cast<size_t>(t.rows) * t.cols * D;
+            t.block->ptr = heap_.alloc_resident<S>(raw, ResidentKind::OwnerNear);
+            t.block->rows = t.rows;
+            t.block->cols = t.cols;
+            t.fresh = true;
+            ++stats.new_targets;
+        }
+#endif
         lap(stats.og_mat);
         phase.next("group window");
         // The group's source slots, decompressed into a window of their own.
@@ -7303,6 +7334,7 @@ int LevelEliminator<CoordType, DataType, KernelType>::eliminate_wave(
         std::unordered_map<uint64_t, size_t> win_at;
         SolveXnrWave w;   // (its plan and lists released after the group's sync: the
                           //  decompression then runs under the group's staging)
+#ifdef H2_HAVE_NVCOMP
         if (wave_reads_stores) {
             struct Need { int32_t src; int32_t slot; int which; size_t off; };
             std::vector<Need> needs;   // in traversal order, so every rank agrees
@@ -7353,6 +7385,7 @@ int LevelEliminator<CoordType, DataType, KernelType>::eliminate_wave(
             stats.ow_slots += static_cast<int64_t>(needs.size());
             ++stats.ow_groups;
         }
+#endif
         lap(stats.og_win);
         phase.next("group stage");
         owner_meta_.clear();
@@ -7446,6 +7479,7 @@ int LevelEliminator<CoordType, DataType, KernelType>::eliminate_wave(
         // The next group's packed blocks gathered now, on the near copy
         // stream, while this group's GEMMs run.  A wave's groups partition
         // its targets, so nothing this group writes is among them.
+#ifdef H2_HAVE_NVCOMP
         if (gi + 1 < owner_groups.size() && kHoldNearBlocksPacked && compress_factors_ >= 1) {
             const auto [nf, nl] = owner_groups[gi + 1];
             GatherPlan np;
@@ -7472,6 +7506,9 @@ int LevelEliminator<CoordType, DataType, KernelType>::eliminate_wave(
             release_solve_xnr_wave(w);
             heap_.free(reinterpret_cast<char*>(const_cast<void**>(w.d_srcs)));
         }
+#else
+        check_cuda(cudaStreamSynchronize(stream), "owner group");
+#endif
         stats.og_dev_eval += gmarks.seconds(0);
         for (size_t j = 0; j < gb.size(); ++j) {
             stats.og_dev_gemm[std::min<size_t>(j, EliminatorStats::kOwnerDepthBins - 1)] += gmarks.seconds(j + 1);
@@ -7492,6 +7529,7 @@ int LevelEliminator<CoordType, DataType, KernelType>::eliminate_wave(
         // once per writing wave, 8.9 times on average: 70-83% of the bytes
         // have their last write in the final quarter of the waves, so
         // compressing once per block is not available.
+#ifdef H2_HAVE_NVCOMP
         const bool og_pressure = under_pressure();
         if (kHoldNearBlocksPacked && compress_factors_ >= 1 && replicated_) {
             pack_near_by_rule(targets, first, last, stream, og_pressure);
@@ -7528,6 +7566,7 @@ int LevelEliminator<CoordType, DataType, KernelType>::eliminate_wave(
             heap_.free(group_arena_.base);
             group_arena_ = GroupArena{};
         }
+#endif
         lap(stats.og_pack);
     }
     marks.mark(stream);  // 7: owner GEMMs
@@ -8117,6 +8156,7 @@ void LevelEliminator<CoordType, DataType, KernelType>::finish() {
         if (!st.eliminated) throw std::runtime_error("LevelEliminator::finish: a box was not eliminated");
     }
     auto& stats = eliminator_stats();
+#ifdef H2_HAVE_NVCOMP
     if (env::trace("wave")) {   // (8x diagnostics) the near store's live bytes against what its host region holds
         double live = 0.0, runs = 0.0;
         size_t blocks = 0;
@@ -8138,6 +8178,7 @@ void LevelEliminator<CoordType, DataType, KernelType>::finish() {
                     tail_extents_.size(), static_cast<double>(near_host_arena(level_index_).used()) / 1e9);
         std::fflush(stdout);
     }
+#endif
     if (owner_ != nullptr) {  // the last payloads out, the receive buffers back
         check_cuda(cudaStreamSynchronize(Context::instance().stream()), "owner level: last sends");
         owner_progress();
@@ -8192,7 +8233,9 @@ void LevelEliminator<CoordType, DataType, KernelType>::finish() {
         stats.heap_peak_resident = heap_.resident_at_peak();
         stats.heap_peak_transient = heap_.transient_at_peak();
     }
+#ifdef H2_HAVE_NVCOMP
     compact_near_store();   // before the transition packs the parents beside it (into the freed chunks)
+#endif
     stats.finish += std::chrono::duration<double>(clock::now() - t0).count();
 }
 
@@ -11915,6 +11958,7 @@ bool LevelEliminator<CoordType, DataType, KernelType>::keep_factor_sources(
     auto place = [&](int at_comp, const char* raw, size_t raw_bytes, size_t& bytes, uint32_t& chunk0,
                      uint32_t& nchunks) {
         const size_t off = total;
+#ifdef H2_HAVE_NVCOMP
         if (compressed && at_comp >= 0 && raw_bytes > 0 && comp[static_cast<size_t>(at_comp)].bytes > 0) {
             const CompressedXnr& ci = comp[static_cast<size_t>(at_comp)];
             const auto& cks = xnr_compressor_.chunks();
@@ -11929,7 +11973,9 @@ bool LevelEliminator<CoordType, DataType, KernelType>::keep_factor_sources(
             }
             bytes = ci.bytes;  // the chunks' padded lengths, summed
             total = align_up(at);
-        } else {
+        } else
+#endif
+        {
             if (raw_bytes > 0) spans.push_back({total, raw, raw_bytes});
             total = align_up(total + raw_bytes);
         }
