@@ -3110,6 +3110,7 @@ public:
         check_cuda(cudaEventRecord(xnr_done_[b], xnr_stream_), "xnr buffer ready");
         xnr_ready_[b] = w;
     }
+#endif
     void xnr_make_resources() {
         if (xnr_stream_ != nullptr) return;
         check_cuda(cudaStreamCreateWithFlags(&xnr_stream_, cudaStreamNonBlocking), "xnr stream");
@@ -3173,11 +3174,6 @@ public:
         if (xnr_stream_ == nullptr) return;
         check_cuda(cudaStreamSynchronize(xnr_stream_), "xnr buffers");
     }
-#else
-    void xnr_sync_buffers() {}
-#endif
-
-
     // A level's solve data does not match the tables it was prepared with:
     // box b's vector length (b == data.size(): too few boxes).
     [[noreturn]] void vector_size_error(const char* where, const DeviceSolveLevel& L,
